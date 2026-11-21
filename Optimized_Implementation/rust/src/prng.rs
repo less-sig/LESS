@@ -122,8 +122,12 @@ where
     rand_range_impl::<1, R>(buffer, state);
 }
 
-
-
+/// Uniform permutation sampling by sorting random keys through Batcher's
+/// merge-exchange network:
+///
+///   - draw n uniform 32-bit keys
+///   - reject and redraw if any two are equal
+///   - sort (key, payload) pairs; the sort permutation is the output
 pub fn merge_exchange<R>(
     buffer: &mut [u16],
     state: &mut R,
@@ -131,53 +135,88 @@ pub fn merge_exchange<R>(
 where
     R: XofReader
 {
-    let n = buffer.len() as u32;
+    let n = buffer.len();
+    if n < 2 {
+        return;
+    }
 
-    let mut rand: u64 = 0;
-    let mut ctr: u32 = 0;
+    // Kept so a rejected attempt restarts from the caller's input.
+    let original: Vec<u16> = buffer.to_vec();
+    let mut keys: Vec<u32> = vec![0u32; n];
 
-    // Find the largest power of 2 less than n
+    loop {
+        let raw = csprng_randombytes(state, n * KEY_BYTES);
+        for i in 0..n {
+            let b: [u8; KEY_BYTES] =
+                raw[i * KEY_BYTES..(i + 1) * KEY_BYTES].try_into().unwrap();
+            keys[i] = u32::from_le_bytes(b);
+        }
+
+        buffer.copy_from_slice(&original);
+        merge_exchange_network(&mut keys, buffer);
+
+        let mut dup = 0u32;
+        for i in 0..n - 1 {
+            dup |= (keys[i] == keys[i + 1]) as u32;
+        }
+        if dup == 0 {
+            return;
+        }
+    }
+}
+
+/// Bytes of XOF output consumed per key
+const KEY_BYTES: usize = 4;
+
+/// Batcher merge-exchange sorting network, ascending on keys 
+pub fn merge_exchange_network(keys: &mut [u32], payload: &mut [u16]) {
+    debug_assert_eq!(keys.len(), payload.len());
+    let n = keys.len() as u32;
+    if n < 2 {
+        return;
+    }
+
     let mut t: u32 = 1;
     while t < n - t {
         t += t;
     }
 
-    for p_step in (0..).map(|i| t >> i).take_while(|&x| x > 0) {
-        let mut q = t << 1u32;
+    let mut p = t;
+    while p > 0 {
+        let mut q = t << 1;
         let mut r: u32 = 0;
-        let mut d: u32 = p_step;
+        let mut d: u32 = p;
         loop {
             q >>= 1;
             for i in 0..(n - d) {
-                if (i & p_step) == r {
-                    // Refill random bits if exhausted
-                    if ctr == 0 {
-                        let mut buf: [u8; 8] = [0u8; 8];
-                        state.read(&mut buf);
-                        rand = u64::from_le_bytes(buf);
-                        ctr = 64;
-                    }
+                if (i & p) == r {
+                    let ia = i as usize;
+                    let ib = (i + d) as usize;
 
-                    // Constant-time mask: 0xFFFF if (rand & 1) == 1, else 0x0000
-                    let mask: u16 = if (rand & 1) == 1 { 0xFFFF } else { 0 };
+                    let ka = keys[ia];
+                    let kb = keys[ib];
 
-                    // Conditional swap using masked XOR
-                    let a = buffer[i as usize];
-                    let b = buffer[(i + d) as usize];
-                    buffer[i as usize] = a ^ (mask & (a ^ b));
-                    buffer[(i + d) as usize] = b ^ (mask & (a ^ b));
+                    let borrow = (kb as u64).wrapping_sub(ka as u64);
+                    let mask = 0u32.wrapping_sub((borrow >> 63) as u32);
 
-                    // Drain random bit and counter
-                    rand >>= 1;
-                    ctr -= 1;
+                    let kdiff = (ka ^ kb) & mask;
+                    keys[ia] = ka ^ kdiff;
+                    keys[ib] = kb ^ kdiff;
+
+                    let va = payload[ia];
+                    let vb = payload[ib];
+                    let vdiff = (va ^ vb) & (mask as u16);
+                    payload[ia] = va ^ vdiff;
+                    payload[ib] = vb ^ vdiff;
                 }
             }
-            d = q - p_step;
-            r = p_step;
-            if q == p_step {
+            d = q - p;
+            r = p;
+            if q == p {
                 break;
             }
         }
+        p >>= 1;
     }
 }
 

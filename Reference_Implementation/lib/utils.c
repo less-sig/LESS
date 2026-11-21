@@ -29,48 +29,99 @@
 #include "rng.h"
 
 #include <stdint.h>
+#include <string.h>
 
-/// needed randomness: n * 1/4 * \floor(log n) * (\floor(log n) + 1)
-/// \param P[out]
-/// \param n[in]:
-/// \param state[in]:
-void merge_exchange(uint16_t *P,
-                    const uint32_t n,
-                    SHAKE_STATE_STRUCT *state) {
-    uint64_t rand = 0;
-    uint32_t ctr = 0;
+/// Bytes of XOF output consumed per key in merge_exchange
+#define MERGE_EXCHANGE_KEY_BYTES 4
+
+/// Batcher merge-exchange sorting network
+///
+/// \param keys[in/out]: sort keys
+/// \param payload[in/out]: carried along by the same swaps
+/// \param n[in]: number of elements, n <= N
+void merge_exchange_network(uint32_t *keys,
+                            uint16_t *payload,
+                            const uint32_t n) {
+    if (n < 2) { return; }
 
     uint32_t t = 1;
     while (t < n - t) t += t;
 
-    for (uint32_t p = t; p > 0; p>>=1) {
-        uint32_t q = t<<1u;
+    for (uint32_t p = t; p > 0; p >>= 1) {
+        uint32_t q = t << 1u;
         uint32_t r = 0;
         uint32_t d = p;
         do {
             q >>= 1;
             for (uint32_t i = 0; i < (n - d); i++) {
                 if ((i & p) == r) {
-                    if (ctr == 0) {
-                        csprng_randombytes((unsigned char *)&rand, 8, state);
-                        ctr = 64;
-                    }
+                    const uint32_t ka = keys[i];
+                    const uint32_t kb = keys[i + d];
 
-                    // select random bit
-                    const uint16_t mask = COMPUTE_CT_MASK((rand&1), 1);
-                    MASKED_SWAP(P[i], P[i+d], mask);
+                    const uint64_t borrow = (uint64_t)kb - (uint64_t)ka;
+                    const uint32_t mask = (uint32_t)0 - (uint32_t)(borrow >> 63);
 
-                    // update random counter
-                    rand >>= 1;
-                    ctr -= 1;
+                    const uint32_t kdiff = (ka ^ kb) & mask;
+                    keys[i]     = ka ^ kdiff;
+                    keys[i + d] = kb ^ kdiff;
+
+                    const uint16_t va = payload[i];
+                    const uint16_t vb = payload[i + d];
+                    const uint16_t vdiff = (uint16_t)((va ^ vb) & (uint16_t)mask);
+                    payload[i]     = (uint16_t)(va ^ vdiff);
+                    payload[i + d] = (uint16_t)(vb ^ vdiff);
                 }
             }
             d = q - p;
             r = p;
-        } while(q != p);
+        } while (q != p);
     }
 }
 
+/// Uniform permutation sampling by sorting random keys through Batcher's
+/// merge-exchange network:
+///
+///   - draw n uniform 32-bit keys
+///   - reject and redraw if any two are equal
+///   - sort (key, payload) pairs; the sort permutation is the output
+///
+/// Randomness consumed: MERGE_EXCHANGE_KEY_BYTES*n bytes per attempt.
+/// \param P[in/out]: permutation to shuffle
+/// \param n[in]: number of elements, n <= N
+/// \param state[in/out]: initialised prng state
+void merge_exchange(uint16_t *P,
+                    const uint32_t n,
+                    SHAKE_STATE_STRUCT *state) {
+    uint32_t keys[N];
+    uint16_t original[N];
+    uint8_t raw[N * MERGE_EXCHANGE_KEY_BYTES];
+
+    if (n < 2) { return; }
+
+    // Kept so a rejected attempt restarts from the caller's input
+    memcpy(original, P, (size_t)n * sizeof(uint16_t));
+
+    while (1) {
+        csprng_randombytes(raw, (size_t)n * MERGE_EXCHANGE_KEY_BYTES, state);
+        for (uint32_t i = 0; i < n; i++) {
+            const uint8_t *b = raw + (size_t)i * MERGE_EXCHANGE_KEY_BYTES;
+            keys[i] = (uint32_t)b[0]
+                    | ((uint32_t)b[1] << 8)
+                    | ((uint32_t)b[2] << 16)
+                    | ((uint32_t)b[3] << 24);
+        }
+
+        memcpy(P, original, (size_t)n * sizeof(uint16_t));
+        merge_exchange_network(keys, P, n);
+
+        // Succeeds if no repeated keys are found
+        uint32_t dup = 0;
+        for (uint32_t i = 0; i + 1 < n; i++) {
+            dup |= (uint32_t)(keys[i] == keys[i + 1]);
+        }
+        if (dup == 0) { return; }
+    }
+}
 
 
 /// Compare two arrays for equality in constant time.

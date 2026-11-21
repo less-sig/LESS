@@ -58,9 +58,13 @@ def fq_star_rnd_state_elements(state, n: int) -> list[Fq]:
     return rand_range_impl(state, n, 1)
 
 
-def merge_exchange(buffer: list[int], state) -> list[int]:
-    n = len(buffer)
-    rand, ctr = 0, 0
+# Bytes of XOF output consumed per sort key.
+MERGE_EXCHANGE_KEY_BYTES = 4
+
+def merge_exchange_network(keys: list[int], payload: list[int]):
+    n = len(keys)
+    if n < 2:
+        return
 
     # Find the largest power of 2 less than n
     t = 1
@@ -74,24 +78,42 @@ def merge_exchange(buffer: list[int], state) -> list[int]:
             q >>= 1
             for i in range(n - d):
                 if (i & p_step) == r:
-                    # Refill random bits if exhausted
-                    if ctr == 0:
-                        rand = int.from_bytes(state.read(8), "little")
-                        ctr = 64
-
-                    # Conditional swap
-                    if rand & 1:
-                        buffer[i], buffer[i + d] = buffer[i + d], buffer[i]
-
-                    # Drain random bit and counter
-                    rand >>= 1
-                    ctr -= 1
+                    if keys[i + d] < keys[i]:
+                        keys[i], keys[i + d] = keys[i + d], keys[i]
+                        payload[i], payload[i + d] = payload[i + d], payload[i]
             d = q - p_step
             r = p_step
             if q == p_step:
                 break
         p_step >>= 1
-    return buffer
+
+
+def merge_exchange(buffer: list[int], state) -> list[int]:
+    """
+    Uniform permutation sampling by sorting random keys through Batcher's
+    merge-exchange network.
+    """
+
+    n = len(buffer)
+    if n < 2:
+        return buffer
+
+    original = list(buffer)
+    while True:
+        raw = state.read(n * MERGE_EXCHANGE_KEY_BYTES)
+        keys = [
+            int.from_bytes(
+                raw[i * MERGE_EXCHANGE_KEY_BYTES:(i + 1) * MERGE_EXCHANGE_KEY_BYTES],
+                "little",
+            )
+            for i in range(n)
+        ]
+
+        buffer[:] = original
+        merge_exchange_network(keys, buffer)
+
+        if all(keys[i] != keys[i + 1] for i in range(n - 1)):
+            return buffer
 
 
 def test():
